@@ -3,10 +3,12 @@
 //      per-group Block-128 LDLQ support with diagonal Hessian weights) -> ~2-5 ms per full expert on RTX 5070 Ti!
 //   2. Fast lookup-free ALU-TCQ GPU decoder & sparse-ReLU^2 expert evaluator (for parity verification
 //      and Blackwell sm_120 bandwidth benchmarking).
+// NOTE: Reference NVRTC CUDA kernel wrapper extracted from NimbleChonk (hamb1y/nimblechonk).
+// Requires NimbleChonk's thin NVRTC driver wrapper (core/kernels/gpu/cuda.h) to compile.
 #pragma once
 #include <cstdint>
 #include <vector>
-#include "kernels/cpu/cxr2.h"
+#include "cxr2.h"
 #include "kernels/gpu/cuda.h"
 
 namespace nc::gpu {

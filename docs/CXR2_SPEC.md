@@ -16,7 +16,7 @@ Every design choice in `CXR2` was validated on a controlled multi-layer benchmar
    - `W2` (`[768, n_live]`) is rotated along its **768-dim output axis** (`W2' = H_out W2`), NOT along the hidden axis. Every column `j` remains 1-to-1 with hidden unit `j`, preserving **100% of dead-unit pruning AND 100% of runtime `ReLU^2` column-skipping sparsity (~85–92% skipped columns!)**, with a single inverse `RHT-128` on the summed block output `z[768]`.
    - Slashes output MSE by **-26%** vs unrotated quantization.
 3. **Lookup-Free ALU Bitshift Trellis Coded Quantization (`ALU-TCQ`):**
-   - Outperforms post-RHT Scalar RTN, Gaussian Lloyd-Max, Set-Partitioned Convolutional TCQ, and algebraic Voronoi $E_8$ Lattice VQ by **31–55% lower output MSE** at equal or lower bpw, while achieving **9.25 GW/s on 1 AVX-512 core** and **258 GW/s on Blackwell `sm_120`**!
+   - Outperforms post-RHT Scalar RTN, Gaussian Lloyd-Max, Set-Partitioned Convolutional TCQ, and algebraic Voronoi $E_8$ Lattice VQ by **31–55% lower output MSE** at equal or lower bpw, while achieving **9.25 GW/s on 1 AVX-512 core** and **257.44 GW/s on Blackwell `sm_120`**!
    - Uses a continuous right-shift trellis (`S ∈ {8, 9, 10}` overlap bits = 256/512/1024 states) over each 768-element vector (`6 × 128` FP16 scale groups), decoded via a pure-ALU bijective integer hash + 4-op `rsqrt` Gaussian inverse-CDF transfer (`std = 0.9992`, `kurt = 2.95`):
      ```c
      uint32_t h = win * 0x9E3779B1u + 0x85EBCA77u;
@@ -82,7 +82,7 @@ All offsets are in bytes from the start of the record (little-endian, 64-byte al
 | Set-Partitioned Conv-TCQ-2.50 (`S=6`) | 2.531 | 2.534 | 0.2642 | 0.2642 | 0.16849 | 0.9172 | 10.37 GW/s (AVX-512) |
 | Algebraic Voronoi $E_8$ VQ-2.50 | 2.472 | 2.475 | 0.2732 | 0.2731 | 0.20020 | 0.9045 | 0.47 GW/s (scalar) |
 | **ALU-TCQ-2.50 (`S=8`, RHT-128)** | **2.531** | **2.534** | **0.1944** | **0.1944** | **0.08998** | **0.9557** | **9.25 GW/s (AVX-512)** |
-| **ALU-TCQ (`2.75/2.25`, `S=8`, RHT-128)** | **2.531** | **2.534** | **0.1648** | **0.2297** | **0.08105** | **0.9605** | **258 GW/s (`sm_120`)** |
+| **ALU-TCQ (`2.75/2.25`, `S=8`, RHT-128)** | **2.531** | **2.534** | **0.1648** | **0.2297** | **0.08105** | **0.9605** | **257.44 GW/s (`sm_120`)** |
 
 ### 3.2 Held-Out Ablation (`ALU-TCQ`, 200 Strictly Held-Out Tokens, Identical `2.526` Sec BPW)
 
@@ -113,8 +113,20 @@ All offsets are in bytes from the start of the record (little-endian, 64-byte al
 
 ---
 
-## 4. Runtime Integration Roadmap for `v1.3` (Blackwell `sm_120` & Datacenter)
+## 4. Runtime Integration & Live End-to-End Benchmarks (NimbleChonk)
 
-1. **Tier Manager (`core/tier/tier.cpp`):** Enable `want.allow_cxr2 = true` when opening `layout_version = 2` expert files; store `rec_kind` alongside each RAM arena slot and VRAM slab slot.
-2. **CPU Pool (`core/kernels/cpu/cxr2.h`, `avx512/cxr2_avx512.cpp`):** Wire `cxr2::avx512::eval` into `ek::Pool` (parallelizing across the 64 hidden-unit tasks just like `CXR1`, hoisting `rht128_forward(x)` once per MoE block and `rht128_inverse(z)` once after the routed sum!).
-3. **GPU VRAM Slab (`core/kernels/gpu/cxr2_gpu.cpp`):** Fuse `cxr2_eval_p1` / `cxr2_eval_p2` into the multi-expert `PairList` batch launcher (`experts_run_y_batch`), keeping `CXR2` records directly in VRAM (~1.8–2.1 MB/expert vs 3.34 MB raw = **+65% more experts resident in VRAM!**).
+`CXR2` is wired end-to-end into NimbleChonk (`feat/quant-2.5bpw` @ `d579cdd`):
+1. **Tier Manager & Mixed Slab (`core/tier/tier.cpp`, `core/kernels/gpu/expert.cpp`):** Opens `layout_version = 2` mixed `CXR1`+`CXR2` containers and stores `CXR2` records directly in a 4-class VRAM slab (skipping `to_canonical()`).
+2. **CPU Pool (`core/kernels/cpu/avx512/cxr2_avx512.cpp`):** 64-task parallel AVX-512VBMI decode (4-instruction VBMI bit-window extract, F16C scales, `rsqrt14`) + scalar fallback with hoisted `rht128_forward` / `rht128_inverse`.
+3. **GPU Decode & Prefill (`core/kernels/gpu/expert.cpp`, `pexp.cpp`):** Batched NVRTC kernels (`cxr2_y_p1`, 8-warp Split-J `cxr2_y_p2`, `cxr2_px_p1`/`p2`).
+
+Live benchmark (`--offline --ram-gb 18 --tokens 128`, RTX 5070 Ti 16 GB + Ryzen 9 9900X):
+
+| Metric | `CR53` (Native MXFP4) | `CR37` (`CXR2`, 2.49 bpw) | Delta |
+|---|---:|---:|---:|
+| VRAM experts (10.94 GB slab) | 3,274 | **4,512** | **+37.8%** |
+| Pinned RAM experts (17.84 GiB) | 6,102 | **9,824** | **+61.0%** |
+| SSD experts | 4,960 | **0 (100% resident)** | **-100%** |
+| Short-prompt decode (128 tok) | 114.27 tok/s (249 misses) | **125.58 tok/s (0 misses)** | **+9.9%** |
+| Long-prompt prefill (3,064 tok) | 464.7 tok/s | **676.7 tok/s** | **+45.6%** |
+| Long-prompt decode (128 tok) | 53.10 tok/s (1,061 misses) | **104.68 tok/s (45 misses)** | **+97.1% (1.97x)** |
